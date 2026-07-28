@@ -83,7 +83,10 @@
 #   Before a secondmate launch, the home is locally fast-forwarded to the primary
 #   default-branch commit when safe; skipped syncs warn and launch unchanged.
 #   Ship/scout spawns refuse to launch unless the resolved task path is a real
-#   git worktree root distinct from the primary project checkout.
+#   git worktree root distinct from the primary project checkout, and unless its
+#   HEAD is exactly the project's intended base - the commit at the default
+#   branch's own configured upstream, or the local default branch when it has
+#   none. That base is recorded as base= in the task's meta.
 # Batch dispatch: pass one or more `id=repo` pairs instead of a single <id> <project>, e.g.
 #     fm-spawn.sh fix-a-k3=projects/foo add-b-q7=projects/bar [--scout]
 #   Each pair re-execs this script in single-task mode, so the single path stays the only
@@ -850,6 +853,65 @@ validate_spawn_worktree() {  # <source> <inspect-target>
   fi
 }
 
+# The base a task is actually built on. Empty for a secondmate launch, which
+# leases a firstmate home rather than acquiring a project worktree.
+SPAWN_BASE_REF=""
+SPAWN_BASE_COMMIT=""
+
+# Resolve the base commit the project INTENDS its task worktrees to start from,
+# and the ref it came from. Sets SPAWN_BASE_REF/SPAWN_BASE_COMMIT; returns 1 when
+# the project has no resolvable default branch.
+#
+# The commit deliberately does NOT come from refs/remotes/origin/HEAD, the ref
+# the worktree provider itself resolves: that hardcoded-remote assumption is what
+# handed out a base from the wrong remote on 2026-07-28, and a guard repeating it
+# cannot see the failure it is meant to catch. It comes from the default branch's
+# OWN configured upstream instead, so a fork topology (origin = the deployed fork,
+# upstream = the contribution target) and a plain single-remote home each resolve
+# to the remote that home actually ships from, with no literal remote name here.
+# A default branch with no upstream at all - a local-only project - falls back to
+# the local branch ref, which is the only base it can have.
+# Only the branch NAME still goes through default_branch's origin/HEAD lookup:
+# which branch is default was never the failure axis (both remotes agree on it),
+# and its local main/master fallback is what keeps remote-less projects resolving.
+spawn_intended_base() {  # <project-dir>
+  local dir=$1 branch upstream
+  branch=$(default_branch "$dir") || return 1
+  upstream=$(git -C "$dir" rev-parse --symbolic-full-name --verify --quiet "$branch@{upstream}" 2>/dev/null || true)
+  SPAWN_BASE_REF=${upstream:-refs/heads/$branch}
+  SPAWN_BASE_COMMIT=$(git -C "$dir" rev-parse --verify --quiet "$SPAWN_BASE_REF^{commit}" 2>/dev/null) || return 1
+  [ -n "$SPAWN_BASE_COMMIT" ] || return 1
+}
+
+# Refuse a worktree whose HEAD is not exactly the project's intended base, at the
+# one moment the mistake is still free to fix. The predicate is equality, not
+# "contains the base": a freshly acquired worktree is supposed to sit on the
+# intended tip, so a worktree BEHIND it (a stale pool entry) and one AHEAD of it
+# (a recycled entry still carrying commits) are both bases nobody chose, and both
+# produce a diff written against the wrong tree. A transient false refusal - the
+# default branch advancing between acquisition and this check - costs one respawn,
+# which is the same trade the isolation assertion above already makes.
+validate_spawn_base() {  # <source> <inspect-target>
+  local source=$1 inspect_target=$2 branch wt_head
+  if ! spawn_intended_base "$PROJ_ABS"; then
+    echo "error: cannot determine the intended base for $PROJ_ABS: it has no origin/HEAD and no local main or master branch; refusing to launch $source on an unverifiable base. Give the clone a default branch - either a local main or master, or 'git -C $PROJ_ABS remote set-head <remote> <branch>' - then spawn again. Inspect target $inspect_target" >&2
+    exit 1
+  fi
+  wt_head=$(git -C "$WT" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null || true)
+  if [ -z "$wt_head" ]; then
+    echo "error: cannot read the worktree HEAD of $WT after $source; refusing to launch on an unverifiable base. Inspect target $inspect_target" >&2
+    exit 1
+  fi
+  if [ "$wt_head" != "$SPAWN_BASE_COMMIT" ]; then
+    branch=$(default_branch "$PROJ_ABS" || true)
+    echo "error: $source yielded a worktree on the wrong base; refusing to launch before any work is built on it." >&2
+    echo "  worktree HEAD   $(git -C "$WT" rev-parse --short "$wt_head") (HEAD of $WT)" >&2
+    echo "  intended base   $(git -C "$PROJ_ABS" rev-parse --short "$SPAWN_BASE_COMMIT") ($SPAWN_BASE_REF, resolved from default branch ${branch:-unknown} in $PROJ_ABS)" >&2
+    echo "  Check what that branch tracks and where it points with 'git -C $PROJ_ABS branch -vv', refresh it with 'git -C $PROJ_ABS fetch --all', then spawn again. Inspect target $inspect_target" >&2
+    exit 1
+  fi
+}
+
 herdr_projection_meta_field_exact() {  # <meta> <key>
   local meta=$1 key=$2 count
   [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
@@ -1126,6 +1188,7 @@ EOF
       exit 1
     fi
     validate_spawn_worktree "orca worktree create" "$W"
+    validate_spawn_base "orca worktree create" "$W"
     if [ -z "$ORCA_TERMINAL" ]; then
       ORCA_TERMINAL=$(fm_backend_orca_terminal_create "$ORCA_WORKTREE_ID" "$W") || exit 1
     fi
@@ -1273,6 +1336,7 @@ if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   fi
 
   validate_spawn_worktree "treehouse get" "$T"
+  validate_spawn_base "treehouse get" "$T"
 fi
 
 # Per-task temp root: /tmp/fm-<id>/ with Go's build temp nested at gotmp/. Go won't
@@ -1424,6 +1488,10 @@ META_WINDOW=$T
   echo "window=$META_WINDOW"
   echo "worktree=$WT"
   echo "project=$PROJ_ABS"
+  # base= proves what the task was built on without re-deriving it later. Written
+  # only where a project worktree was acquired and asserted; a secondmate leases a
+  # firstmate home instead, so it records none.
+  [ -z "$SPAWN_BASE_COMMIT" ] || echo "base=$SPAWN_BASE_COMMIT"
   echo "harness=$HARNESS"
   echo "kind=$KIND"
   echo "mode=$MODE"
