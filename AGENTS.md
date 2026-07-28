@@ -261,7 +261,7 @@ Write the task-specific brief under section 11 before spawning.
 
 Spawn only through `bin/fm-spawn.sh` after the profile and backend checks in section 4.
 The spawn must resolve a genuine isolated task worktree distinct from the primary checkout and starting from the project's intended base; a failed isolation or base assertion stops the task.
-A failed base assertion also closes the backend window and hands the leased worktree back to the pool when that destroys nothing, leaving nothing to inspect, while a failed isolation assertion leaves both in place.
+On a pooled worktree, a failed base assertion also closes the backend window and hands the lease back to the pool when that destroys nothing, leaving nothing to inspect, while a failed isolation assertion leaves both in place.
 After spawning, confirm the worker is processing the brief, handle any trust dialog through `harness-adapters`, and record ship or scout work as under way.
 A persistent secondmate is recorded in the secondmate registry and runtime state, never as a backlog work item.
 

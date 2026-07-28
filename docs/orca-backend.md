@@ -30,7 +30,7 @@ Enter and Ctrl-C are supported; Escape is not.
 
 Each task has one Orca-managed git worktree and one Orca terminal.
 `fm-spawn.sh` does not call Treehouse for Orca tasks.
-The normal isolation and unlanded-work refusal rules still apply.
+The normal isolation, intended-base, and unlanded-work refusal rules still apply.
 
 ```text
 backend=orca
