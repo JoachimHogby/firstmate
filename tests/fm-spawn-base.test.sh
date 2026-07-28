@@ -22,7 +22,9 @@ TMP_ROOT=$(fm_test_tmproot fm-spawn-base)
 
 # A fake tmux that reports the leased worktree as the pane's cwd on every read,
 # so the settle loop confirms immediately and the base assertion is what decides
-# the spawn. Every other tmux verb is a no-op, so nothing real is launched.
+# the spawn. Every other tmux verb is a no-op, so nothing real is launched. The
+# window kill and the treehouse lease return are appended to $FM_FAKE_LOG so a
+# refusal's cleanup is observable.
 make_base_fakebin() {
   local dir=$1 fakebin
   fakebin=$(fm_fakebin "$dir")
@@ -35,13 +37,19 @@ esac
 case "${1:-}" in
   display-message) printf 'firstmate\n'; exit 0 ;;
   list-windows) exit 0 ;;
-  has-session|new-session|new-window|kill-window) exit 0 ;;
+  kill-window) printf 'tmux %s\n' "$*" >> "${FM_FAKE_LOG:-/dev/null}"; exit 0 ;;
+  has-session|new-session|new-window) exit 0 ;;
   send-keys) exit 0 ;;
 esac
 exit 0
 SH
-  chmod +x "$fakebin/tmux"
-  fm_fake_exit0 "$fakebin" treehouse
+  cat > "$fakebin/treehouse" <<'SH'
+#!/usr/bin/env bash
+set -u
+printf 'treehouse %s\n' "$*" >> "${FM_FAKE_LOG:-/dev/null}"
+exit 0
+SH
+  chmod +x "$fakebin/tmux" "$fakebin/treehouse"
   printf '%s\n' "$fakebin"
 }
 
@@ -54,6 +62,12 @@ git_q() { git -C "$1" -c user.name='Firstmate Tests' -c user.email='tests@exampl
 #              `origin` one commit behind it. Worktree is at ship/main.
 #   wrongbase - same topology, but the worktree is leased at origin/main: exactly
 #              the wrong-remote base the guard exists to refuse.
+#   ahead    - same topology, worktree at ship/main plus one extra commit: a
+#              recycled pool entry still carrying someone's work.
+#   untracked - same remotes, but main tracks nothing, so the project has remotes
+#              and still resolves no upstream.
+#   nolocalbranch - same remotes, main tracks nothing AND exists in no local ref,
+#              because the clone checked out another branch.
 #   noupstream - no remotes at all, so the default branch has no configured
 #              upstream and the local branch is the only base there is.
 #   nodefault  - no remotes and a branch named neither main nor master, so no
@@ -67,6 +81,7 @@ make_base_case() {
   proj="$case_dir/project"
   wt="$case_dir/wt"
   fakebin=$(make_base_fakebin "$case_dir/fake")
+  : > "$case_dir/fake.log"
   mkdir -p "$home/data" "$home/projects" "$home/state" "$home/config"
   printf 'codex\n' > "$home/config/crew-harness"
 
@@ -86,7 +101,10 @@ make_base_case() {
     git clone --quiet --bare "$proj" "$case_dir/ship.git"
     git_q "$proj" remote add ship "$case_dir/ship.git"
     git_q "$proj" fetch --quiet ship
-    git_q "$proj" branch --quiet --set-upstream-to=ship/main main
+    case "$topology" in
+      untracked|nolocalbranch) ;;
+      *) git_q "$proj" branch --quiet --set-upstream-to=ship/main main ;;
+    esac
     # A decoy origin left one commit behind, standing in for the wrong remote
     # that origin/HEAD would resolve to.
     git clone --quiet --bare "$proj" "$case_dir/origin.git"
@@ -100,9 +118,17 @@ make_base_case() {
     else
       wt_sha=$intended
     fi
+    # origin/HEAD still names main, but no local main survives the rename, so
+    # there is no branch here whose upstream could be read.
+    [ "$topology" != nolocalbranch ] || git_q "$proj" branch -M dev
   fi
 
   git_q "$proj" worktree add --quiet --detach "$wt" "$wt_sha"
+  # A recycled pool entry: the intended base plus work nobody asked for.
+  if [ "$topology" = ahead ]; then
+    git_q "$wt" commit --quiet --allow-empty -m 'commit left by a previous tenant'
+    wt_sha=$(git -C "$wt" rev-parse HEAD)
+  fi
   mkdir -p "$home/data/$id"
   printf 'brief for %s\n' "$id" > "$home/data/$id/brief.md"
   touch "$home/state/.last-watcher-beat"
@@ -110,9 +136,10 @@ make_base_case() {
 }
 
 read_base_record() {
-  IFS='|' read -r _ HOME_DIR PROJ_DIR WT_DIR FAKEBIN_DIR INTENDED_SHA WT_SHA <<EOF
+  IFS='|' read -r CASE_DIR HOME_DIR PROJ_DIR WT_DIR FAKEBIN_DIR INTENDED_SHA WT_SHA <<EOF
 $1
 EOF
+  FAKE_LOG="$CASE_DIR/fake.log"
 }
 
 run_base_spawn() {
@@ -121,7 +148,7 @@ run_base_spawn() {
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
     FM_SPAWN_NO_GUARD=1 TMUX="fake,1,0" \
-    FM_FAKE_PANE_PATH="$WT_DIR" \
+    FM_FAKE_PANE_PATH="$WT_DIR" FM_FAKE_LOG="$FAKE_LOG" \
     PATH="$FAKEBIN_DIR:$PATH" \
     "$SPAWN" "$id" "$PROJ_DIR" 2>&1
 }
@@ -141,6 +168,8 @@ test_matching_base_spawns_and_records_it() {
   assert_contains "$out" "spawned $id" "spawn did not report success"
   assert_grep "base=$INTENDED_SHA" "$HOME_DIR/state/$id.meta" \
     "meta did not record the resolved base commit"
+  assert_no_grep "treehouse return" "$FAKE_LOG" \
+    "an accepted spawn returned its own worktree to the pool"
   pass "a worktree on the project's intended base spawns and records base="
 }
 
@@ -162,11 +191,80 @@ test_wrong_base_refuses_before_launch() {
   assert_contains "$out" "$(git -C "$PROJ_DIR" rev-parse --short "$INTENDED_SHA")" \
     "refusal did not print the intended base commit"
   assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
-  pass "a worktree on the wrong remote's base is refused, naming both commits"
+  # Base drift is an expected live condition, so a refusal must hand back what it
+  # took: a refused spawn writes no meta, so nothing else can reclaim them later.
+  assert_grep "treehouse return --force $WT_DIR" "$FAKE_LOG" \
+    "refused spawn left the pool worktree leased"
+  assert_grep "tmux kill-window" "$FAKE_LOG" \
+    "refused spawn left its backend window open"
+  pass "a worktree on the wrong remote's base is refused, naming both commits and freeing the lease"
 }
 
-# A project whose default branch tracks nothing still has one obvious base - its
-# own local default branch - and must resolve it rather than crash or refuse.
+# The other half of the equality predicate: a recycled worktree sitting one
+# commit AHEAD of the intended base is a base nobody chose too. An ancestor-style
+# "contains the base" predicate would accept this one, so it is what pins the
+# equality choice.
+test_base_ahead_refuses_before_launch() {
+  local rec id out status
+  id=base-ahead-b5
+  rec=$(make_base_case base-ahead "$id" ahead)
+  read_base_record "$rec"
+
+  out=$(run_base_spawn "$id")
+  status=$?
+  expect_code 1 "$status" "spawn should refuse a worktree ahead of the intended base"
+  assert_not_contains "$out" "spawned $id" "spawn reported success on a worktree ahead of the base"
+  assert_contains "$out" "wrong base" "refusal did not name the wrong base"
+  assert_contains "$out" "$(git -C "$WT_DIR" rev-parse --short "$WT_SHA")" \
+    "refusal did not print the worktree's own commit"
+  assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
+  pass "a recycled worktree ahead of the intended base is refused, not accepted"
+}
+
+# A project that HAS remotes but resolves no upstream for its default branch must
+# fail closed rather than silently comparing against a local branch the pool has
+# usually moved past, and must name the command that fixes it.
+test_remoted_project_without_upstream_refuses_with_set_upstream() {
+  local rec id out status
+  id=base-untracked-b6
+  rec=$(make_base_case base-untracked "$id" untracked)
+  read_base_record "$rec"
+
+  out=$(run_base_spawn "$id")
+  status=$?
+  expect_code 1 "$status" "spawn should refuse when a remoted project resolves no upstream"
+  assert_not_contains "$out" "spawned $id" "spawn launched against an unverified local branch"
+  assert_contains "$out" "cannot determine the intended base" "refusal did not name the unresolvable base"
+  assert_contains "$out" "branch --set-upstream-to=<remote>/main main" \
+    "refusal did not name the set-upstream command that fixes it"
+  assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
+  pass "a remoted project whose default branch tracks nothing is refused with a set-upstream remedy"
+}
+
+# origin/HEAD names a default branch that exists in no local ref: the refusal must
+# say that, not claim the clone has no origin/HEAD, and must name a command that
+# can actually run there.
+test_default_branch_without_local_ref_refuses_with_track() {
+  local rec id out status
+  id=base-nolocal-b7
+  rec=$(make_base_case base-nolocal "$id" nolocalbranch)
+  read_base_record "$rec"
+
+  out=$(run_base_spawn "$id")
+  status=$?
+  expect_code 1 "$status" "spawn should refuse when the default branch has no local ref"
+  assert_not_contains "$out" "spawned $id" "spawn launched without a resolvable base"
+  assert_contains "$out" "exists in no local ref" "refusal did not name the missing local branch"
+  assert_contains "$out" "branch --track main <remote>/main" \
+    "refusal did not name a command that works without a local branch"
+  assert_not_contains "$out" "no origin/HEAD" "refusal blamed a cause that is not true here"
+  assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
+  pass "a default branch with no local ref is refused with its own cause and remedy"
+}
+
+# A project with no remotes at all whose default branch tracks nothing still has
+# one obvious base - its own local default branch - and must resolve it rather
+# than crash or refuse.
 test_no_upstream_resolves_local_default_branch() {
   local rec id out status
   id=base-noupstream-b3
@@ -203,6 +301,9 @@ test_unresolvable_default_branch_refuses_with_the_missing_requirement() {
 
 test_matching_base_spawns_and_records_it
 test_wrong_base_refuses_before_launch
+test_base_ahead_refuses_before_launch
+test_remoted_project_without_upstream_refuses_with_set_upstream
+test_default_branch_without_local_ref_refuses_with_track
 test_no_upstream_resolves_local_default_branch
 test_unresolvable_default_branch_refuses_with_the_missing_requirement
 
