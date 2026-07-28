@@ -218,7 +218,36 @@ test_base_ahead_refuses_before_launch() {
   assert_contains "$out" "$(git -C "$WT_DIR" rev-parse --short "$WT_SHA")" \
     "refusal did not print the worktree's own commit"
   assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
-  pass "a recycled worktree ahead of the intended base is refused, not accepted"
+  # Returning this one would clean and reset away the commit the refusal just
+  # reported, so the refusal keeps it and says who has to free the slot.
+  assert_no_grep "treehouse return" "$FAKE_LOG" \
+    "refused spawn returned a worktree carrying a commit no ref keeps"
+  assert_contains "$out" "leaving the leased worktree $WT_DIR in place" \
+    "refusal did not say the worktree was kept for inspection"
+  assert_grep "tmux kill-window" "$FAKE_LOG" \
+    "refused spawn left its backend window open"
+  pass "a recycled worktree ahead of the intended base is refused and kept intact"
+}
+
+# The other half of the same rule: a worktree the pool could otherwise take back
+# is still kept when it holds untracked work, which a forced return would wipe
+# with no reflog to recover it from.
+test_dirty_worktree_is_kept_rather_than_cleaned() {
+  local rec id out status
+  id=base-dirty-b8
+  rec=$(make_base_case base-dirty "$id" wrongbase)
+  read_base_record "$rec"
+  printf 'work nobody committed\n' > "$WT_DIR/scratch.txt"
+
+  out=$(run_base_spawn "$id")
+  status=$?
+  expect_code 1 "$status" "spawn should still refuse a worktree on the wrong base"
+  assert_no_grep "treehouse return" "$FAKE_LOG" \
+    "refused spawn returned a worktree holding untracked work"
+  assert_contains "$out" "leaving the leased worktree $WT_DIR in place" \
+    "refusal did not say the worktree was kept for inspection"
+  assert_present "$WT_DIR/scratch.txt" "the untracked work did not survive the refusal"
+  pass "a worktree holding untracked work is kept rather than cleaned and returned"
 }
 
 # A project that HAS remotes but resolves no upstream for its default branch must
@@ -302,6 +331,7 @@ test_unresolvable_default_branch_refuses_with_the_missing_requirement() {
 test_matching_base_spawns_and_records_it
 test_wrong_base_refuses_before_launch
 test_base_ahead_refuses_before_launch
+test_dirty_worktree_is_kept_rather_than_cleaned
 test_remoted_project_without_upstream_refuses_with_set_upstream
 test_default_branch_without_local_ref_refuses_with_track
 test_no_upstream_resolves_local_default_branch

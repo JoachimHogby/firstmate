@@ -258,6 +258,19 @@ parse_orca_worktree_result() {
   fi
 }
 
+# True when handing <worktree> back to the pool destroys nothing recoverable
+# only through a reflog. `treehouse return --force` cleans and resets, so it is
+# safe on a worktree that is exactly what the pool lent out, and not on one
+# carrying uncommitted or untracked files, or a commit no ref keeps - the very
+# state a base refusal reports on a worktree AHEAD of the intended base.
+spawn_worktree_return_is_lossless() {  # <worktree>
+  local wt=$1 head
+  [ -z "$(git -C "$wt" status --porcelain 2>/dev/null)" ] || return 1
+  head=$(git -C "$wt" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || return 1
+  [ -n "$head" ] || return 1
+  [ -n "$(git -C "$wt" for-each-ref --count=1 --contains "$head" 2>/dev/null)" ]
+}
+
 spawn_abort_cleanup() {
   local status=$?
   if [ "$HERDR_PROJECTION_ABORT_CLEANUP" = 1 ] \
@@ -314,7 +327,9 @@ spawn_abort_cleanup() {
   if [ "$TREEHOUSE_ABORT_CLEANUP" = 1 ]; then
     TREEHOUSE_ABORT_CLEANUP=0
     fm_backend_kill "$BACKEND" "$T" "${ZELLIJ_TAB_ID:-}" "$W" 2>/dev/null || true
-    if ! command -v treehouse >/dev/null 2>&1 \
+    if ! spawn_worktree_return_is_lossless "$WT"; then
+      echo "warning: leaving the leased worktree $WT in place: it carries work that returning it would clean and reset away (uncommitted or untracked files, or a commit no ref keeps). Inspect it, then free the pool slot yourself with 'cd $PROJ_ABS && treehouse return --force $WT'" >&2
+    elif ! command -v treehouse >/dev/null 2>&1 \
        || ! ( cd "$PROJ_ABS" && treehouse return --force "$WT" ) >/dev/null 2>&1; then
       echo "warning: could not return the leased worktree $WT after refusing the spawn; free the pool slot with 'cd $PROJ_ABS && treehouse return --force $WT'" >&2
     fi
