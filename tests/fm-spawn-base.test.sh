@@ -113,6 +113,12 @@ make_base_case() {
     git_q "$proj" fetch --quiet origin
     git_q "$proj" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
     intended=$(git -C "$proj" rev-parse refs/remotes/ship/main)
+    # With no upstream on the default branch the guard falls through to
+    # origin/HEAD, the same ref the pool bases a worktree on, so these two
+    # resolve there and spawn normally rather than refusing.
+    case "$topology" in
+      untracked|nolocalbranch) intended=$(git -C "$proj" rev-parse refs/remotes/origin/main) ;;
+    esac
     if [ "$topology" = wrongbase ]; then
       wt_sha=$(git -C "$proj" rev-parse refs/remotes/origin/main)
     else
@@ -191,13 +197,15 @@ test_wrong_base_refuses_before_launch() {
   assert_contains "$out" "$(git -C "$PROJ_DIR" rev-parse --short "$INTENDED_SHA")" \
     "refusal did not print the intended base commit"
   assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
-  # Base drift is an expected live condition, so a refusal must hand back what it
-  # took: a refused spawn writes no meta, so nothing else can reclaim them later.
-  assert_grep "treehouse return --force $WT_DIR" "$FAKE_LOG" \
-    "refused spawn left the pool worktree leased"
+  # Cleanup is exactly the window this spawn opened. The worktree is left as
+  # found, because the base it carries is the evidence a human has to read.
+  assert_no_grep "treehouse return" "$FAKE_LOG" \
+    "refused spawn returned the worktree instead of leaving it for inspection"
+  assert_contains "$out" "the worktree $WT_DIR was left exactly as it was found" \
+    "refusal did not name the untouched worktree path it kept for inspection"
   assert_grep "tmux kill-window" "$FAKE_LOG" \
-    "refused spawn left its backend window open"
-  pass "a worktree on the wrong remote's base is refused, naming both commits and freeing the lease"
+    "refused spawn left open the window it opened"
+  pass "a worktree on the wrong remote's base is refused, naming both commits and the untouched path"
 }
 
 # The other half of the equality predicate: a recycled worktree sitting one
@@ -219,19 +227,19 @@ test_base_ahead_refuses_before_launch() {
     "refusal did not print the worktree's own commit"
   assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
   # Returning this one would clean and reset away the commit the refusal just
-  # reported, so the refusal keeps it and says who has to free the slot.
+  # reported, so the refusal never returns anything and says the worktree is
+  # being kept. Cleanup is exactly the window this spawn opened.
   assert_no_grep "treehouse return" "$FAKE_LOG" \
     "refused spawn returned a worktree carrying a commit no ref keeps"
-  assert_contains "$out" "leaving the leased worktree $WT_DIR in place" \
-    "refusal did not say the worktree was kept for inspection"
+  assert_contains "$out" "the worktree $WT_DIR was left exactly as it was found" \
+    "refusal did not name the untouched worktree path it kept for inspection"
   assert_grep "tmux kill-window" "$FAKE_LOG" \
-    "refused spawn left its backend window open"
+    "refused spawn left open the window it opened"
   pass "a recycled worktree ahead of the intended base is refused and kept intact"
 }
 
-# The other half of the same rule: a worktree the pool could otherwise take back
-# is still kept when it holds untracked work, which a forced return would wipe
-# with no reflog to recover it from.
+# The same rule seen from the other side: a refusal never touches the worktree,
+# so work living only there survives it.
 test_dirty_worktree_is_kept_rather_than_cleaned() {
   local rec id out status
   id=base-dirty-b8
@@ -244,8 +252,8 @@ test_dirty_worktree_is_kept_rather_than_cleaned() {
   expect_code 1 "$status" "spawn should still refuse a worktree on the wrong base"
   assert_no_grep "treehouse return" "$FAKE_LOG" \
     "refused spawn returned a worktree holding untracked work"
-  assert_contains "$out" "leaving the leased worktree $WT_DIR in place" \
-    "refusal did not say the worktree was kept for inspection"
+  assert_contains "$out" "the worktree $WT_DIR was left exactly as it was found" \
+    "refusal did not name the untouched worktree path it kept for inspection"
   assert_present "$WT_DIR/scratch.txt" "the untracked work did not survive the refusal"
   pass "a worktree holding untracked work is kept rather than cleaned and returned"
 }
@@ -253,7 +261,7 @@ test_dirty_worktree_is_kept_rather_than_cleaned() {
 # A project that HAS remotes but resolves no upstream for its default branch must
 # fail closed rather than silently comparing against a local branch the pool has
 # usually moved past, and must name the command that fixes it.
-test_remoted_project_without_upstream_refuses_with_set_upstream() {
+test_remoted_project_without_upstream_falls_back_to_origin_head() {
   local rec id out status
   id=base-untracked-b6
   rec=$(make_base_case base-untracked "$id" untracked)
@@ -261,19 +269,16 @@ test_remoted_project_without_upstream_refuses_with_set_upstream() {
 
   out=$(run_base_spawn "$id")
   status=$?
-  expect_code 1 "$status" "spawn should refuse when a remoted project resolves no upstream"
-  assert_not_contains "$out" "spawned $id" "spawn launched against an unverified local branch"
-  assert_contains "$out" "cannot determine the intended base" "refusal did not name the unresolvable base"
-  assert_contains "$out" "branch --set-upstream-to=<remote>/main main" \
-    "refusal did not name the set-upstream command that fixes it"
-  assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
-  pass "a remoted project whose default branch tracks nothing is refused with a set-upstream remedy"
+  expect_code 0 "$status" "spawn should proceed when a remoted project resolves no upstream"
+  assert_contains "$out" "spawned $id" "spawn refused a project the pool can still base normally"
+  assert_grep "base=$INTENDED_SHA" "$HOME_DIR/state/$id.meta" \
+    "meta did not record origin/HEAD's commit as the base"
+  pass "a remoted project whose default branch tracks nothing resolves origin/HEAD and spawns"
 }
 
-# origin/HEAD names a default branch that exists in no local ref: the refusal must
-# say that, not claim the clone has no origin/HEAD, and must name a command that
-# can actually run there.
-test_default_branch_without_local_ref_refuses_with_track() {
+# origin/HEAD names a default branch that exists in no local ref. There is still a
+# base to compare against - the ref the pool itself used - so this spawns too.
+test_default_branch_without_local_ref_falls_back_to_origin_head() {
   local rec id out status
   id=base-nolocal-b7
   rec=$(make_base_case base-nolocal "$id" nolocalbranch)
@@ -281,14 +286,11 @@ test_default_branch_without_local_ref_refuses_with_track() {
 
   out=$(run_base_spawn "$id")
   status=$?
-  expect_code 1 "$status" "spawn should refuse when the default branch has no local ref"
-  assert_not_contains "$out" "spawned $id" "spawn launched without a resolvable base"
-  assert_contains "$out" "exists in no local ref" "refusal did not name the missing local branch"
-  assert_contains "$out" "branch --track main <remote>/main" \
-    "refusal did not name a command that works without a local branch"
-  assert_not_contains "$out" "no origin/HEAD" "refusal blamed a cause that is not true here"
-  assert_absent "$HOME_DIR/state/$id.meta" "refused spawn still wrote task metadata"
-  pass "a default branch with no local ref is refused with its own cause and remedy"
+  expect_code 0 "$status" "spawn should proceed when the default branch has no local ref"
+  assert_contains "$out" "spawned $id" "spawn refused a base origin/HEAD resolves fine"
+  assert_grep "base=$INTENDED_SHA" "$HOME_DIR/state/$id.meta" \
+    "meta did not record origin/HEAD's commit as the base"
+  pass "a default branch with no local ref still resolves through origin/HEAD"
 }
 
 # A project with no remotes at all whose default branch tracks nothing still has
@@ -332,8 +334,8 @@ test_matching_base_spawns_and_records_it
 test_wrong_base_refuses_before_launch
 test_base_ahead_refuses_before_launch
 test_dirty_worktree_is_kept_rather_than_cleaned
-test_remoted_project_without_upstream_refuses_with_set_upstream
-test_default_branch_without_local_ref_refuses_with_track
+test_remoted_project_without_upstream_falls_back_to_origin_head
+test_default_branch_without_local_ref_falls_back_to_origin_head
 test_no_upstream_resolves_local_default_branch
 test_unresolvable_default_branch_refuses_with_the_missing_requirement
 
