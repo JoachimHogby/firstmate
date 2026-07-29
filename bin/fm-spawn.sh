@@ -83,7 +83,13 @@
 #   Before a secondmate launch, the home is locally fast-forwarded to the primary
 #   default-branch commit when safe; skipped syncs warn and launch unchanged.
 #   Ship/scout spawns refuse to launch unless the resolved task path is a real
-#   git worktree root distinct from the primary project checkout.
+#   git worktree root distinct from the primary project checkout, and unless its
+#   HEAD is exactly the project's intended base - the commit at the default
+#   branch's own configured upstream, then refs/remotes/origin/HEAD, then the
+#   local default branch. On every backend, a base refusal closes only the window
+#   or terminal this spawn opened and leaves the worktree untouched for
+#   inspection - it neither returns a pooled worktree nor removes the one Orca
+#   created for the spawn. That base is recorded as base= in the task's meta.
 # Batch dispatch: pass one or more `id=repo` pairs instead of a single <id> <project>, e.g.
 #     fm-spawn.sh fix-a-k3=projects/foo add-b-q7=projects/bar [--scout]
 #   Each pair re-execs this script in single-task mode, so the single path stays the only
@@ -222,6 +228,7 @@ if [ "$BACKEND" = orca ]; then
   fm_backend_orca_runtime_check || exit 1
 fi
 ORCA_ABORT_CLEANUP=0
+BASE_REFUSAL_CLEANUP=0
 ORCA_WORKTREE_ID=
 ORCA_TERMINAL=
 HERDR_PROJECTION_ABORT_CLEANUP=0
@@ -271,6 +278,33 @@ spawn_abort_cleanup() {
   if [ "$HERDR_PRESENTATION_ORDER_LOCK_HELD" = 1 ]; then
     HERDR_PRESENTATION_ORDER_LOCK_HELD=0
     fm_lock_release "$HERDR_PRESENTATION_ORDER_LOCK" || true
+  fi
+  # A base refusal cleans up exactly what this spawn created and nothing else: the
+  # window or terminal it opened. The worktree is deliberately left as found on
+  # every backend, including the one Orca created for this spawn, because a base
+  # nobody chose is the evidence the refusal just reported and removing or
+  # returning it destroys that evidence along with any untracked work and any
+  # commit no ref keeps. This runs before the Orca block and disarms it so the
+  # guarantee holds for `backend=orca` too. Plain `treehouse get` takes no durable
+  # lease - occupancy is process-based - so closing the window is the whole
+  # discharge and the pool reclaims the entry once a human is done with it; an
+  # Orca worktree stays registered under the id named below until a human removes
+  # it.
+  if [ "$BASE_REFUSAL_CLEANUP" = 1 ]; then
+    local kept_note=""
+    BASE_REFUSAL_CLEANUP=0
+    ORCA_ABORT_CLEANUP=0
+    if [ "$BACKEND" = orca ]; then
+      if [ -n "${ORCA_TERMINAL:-}" ]; then
+        fm_backend_kill orca "$ORCA_TERMINAL" 2>/dev/null || true
+      fi
+      if [ -n "${ORCA_WORKTREE_ID:-}" ]; then
+        kept_note="; it stays registered as orca worktree $ORCA_WORKTREE_ID until you remove it"
+      fi
+    else
+      fm_backend_kill "$BACKEND" "$T" "${ZELLIJ_TAB_ID:-}" "$W" 2>/dev/null || true
+    fi
+    echo "warning: the worktree $WT was left exactly as it was found, deliberately, so the base it carries can be inspected; firstmate closed only the window it opened and neither removed the worktree nor returned it to the pool$kept_note" >&2
   fi
   if [ "$ORCA_ABORT_CLEANUP" = 1 ]; then
     ORCA_ABORT_CLEANUP=0
@@ -850,6 +884,99 @@ validate_spawn_worktree() {  # <source> <inspect-target>
   fi
 }
 
+# The base a task is actually built on, and the branch and ref it came from.
+# Empty for a secondmate launch, which leases a firstmate home rather than
+# acquiring a project worktree.
+SPAWN_BASE_BRANCH=""
+SPAWN_BASE_REF=""
+SPAWN_BASE_COMMIT=""
+
+# Resolve the base commit the project INTENDS its task worktrees to start from,
+# and the branch and ref it came from. Sets SPAWN_BASE_BRANCH as soon as a name
+# exists, then SPAWN_BASE_REF/SPAWN_BASE_COMMIT. Two unresolvable outcomes, each
+# with its own status so the caller names the cause that actually occurred:
+#   1  no default branch at all (no origin/HEAD, no local main or master)
+#   2  a default branch whose every candidate ref carries no commit
+#
+# The candidate order is the point of the guard. The default branch's OWN
+# configured upstream comes first, because that is the remote the project
+# actually ships from: a fork topology (origin = the deployed fork, upstream =
+# the contribution target) and a plain single-remote home both resolve correctly
+# with no literal remote name here, and a hardcoded origin is exactly what handed
+# out a base from the wrong remote on 2026-07-28.
+# refs/remotes/origin/HEAD comes second because that is the ref the worktree
+# provider bases a pooled worktree on. For a project whose default branch tracks
+# nothing this makes the guard agree with the pool rather than refuse it, which
+# is the deliberate trade: the guard is a no-op for those projects instead of a
+# permanent outage, and it keeps its teeth for every project that does declare an
+# upstream - the topology the incident actually occurred in.
+# A local branch ref comes last, for a project with no remotes at all, where it
+# is the only base there is.
+# Only the branch NAME goes through default_branch's origin/HEAD lookup: which
+# branch is default was never the failure axis (both remotes agree on it), and
+# its local main/master fallback is what keeps remote-less projects resolving.
+spawn_intended_base() {  # <project-dir>
+  local dir=$1 branch upstream ref
+  branch=$(default_branch "$dir") || return 1
+  SPAWN_BASE_BRANCH=$branch
+  upstream=$(git -C "$dir" rev-parse --symbolic-full-name --verify --quiet "$branch@{upstream}" 2>/dev/null || true)
+  for ref in "$upstream" refs/remotes/origin/HEAD "refs/heads/$branch"; do
+    [ -n "$ref" ] || continue
+    SPAWN_BASE_COMMIT=$(git -C "$dir" rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null || true)
+    if [ -n "$SPAWN_BASE_COMMIT" ]; then
+      SPAWN_BASE_REF=$ref
+      return 0
+    fi
+  done
+  return 2
+}
+
+# Refuse a worktree whose HEAD is not exactly the project's intended base, at the
+# one moment the mistake is still free to fix. The predicate is equality, not
+# "contains the base": a freshly acquired worktree is supposed to sit on the
+# intended tip, so a worktree BEHIND it (a stale pool entry) and one AHEAD of it
+# (a recycled entry still carrying commits) are both bases nobody chose, and both
+# produce a diff written against the wrong tree. A transient false refusal - the
+# default branch advancing between acquisition and this check - costs one respawn,
+# which is the same trade the isolation assertion above already makes.
+#
+# The guard owns its refusal cleanup rather than leaving it to its call sites:
+# BASE_REFUSAL_CLEANUP is armed across the whole assertion and cleared only once
+# it passes, so every exit below - on any backend, including a future one - gets
+# the same window-only discharge without a caller having to remember it. That is
+# also why no message here points at the session endpoint the way
+# validate_spawn_worktree does: cleanup closes that window moments later, while
+# the worktree named below is exactly what survives for inspection.
+validate_spawn_base() {  # <source>
+  local source=$1 wt_head rc=0
+  BASE_REFUSAL_CLEANUP=1
+  spawn_intended_base "$PROJ_ABS" || rc=$?
+  case "$rc" in
+    0) ;;
+    1)
+      echo "error: cannot determine the intended base for $PROJ_ABS: it has no origin/HEAD and no local main or master branch; refusing to launch $source on an unverifiable base. Give the clone a default branch - either a local main or master, or 'git -C $PROJ_ABS remote set-head <remote> <branch>' - then spawn again. Inspect the untouched worktree $WT" >&2
+      exit 1
+      ;;
+    *)
+      echo "error: cannot determine the intended base for $PROJ_ABS: its default branch $SPAWN_BASE_BRANCH carries no commit through its upstream, through origin/HEAD, or as a local branch; refusing to launch $source on an unverifiable base. Fetch the remote this project ships from, or create the local $SPAWN_BASE_BRANCH, checking with 'git -C $PROJ_ABS branch -vv' and 'git -C $PROJ_ABS remote -v', then spawn again. Inspect the untouched worktree $WT" >&2
+      exit 1
+      ;;
+  esac
+  wt_head=$(git -C "$WT" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null || true)
+  if [ -z "$wt_head" ]; then
+    echo "error: $source yielded no readable HEAD commit; refusing to launch on an unverifiable base. Inspect the untouched worktree $WT" >&2
+    exit 1
+  fi
+  if [ "$wt_head" != "$SPAWN_BASE_COMMIT" ]; then
+    echo "error: $source yielded a worktree on the wrong base; refusing to launch before any work is built on it." >&2
+    echo "  worktree HEAD   $(git -C "$WT" rev-parse --short "$wt_head") (HEAD of $WT)" >&2
+    echo "  intended base   $(git -C "$PROJ_ABS" rev-parse --short "$SPAWN_BASE_COMMIT") ($SPAWN_BASE_REF, resolved from default branch $SPAWN_BASE_BRANCH in $PROJ_ABS)" >&2
+    echo "  Check what that branch tracks and where it points with 'git -C $PROJ_ABS branch -vv', refresh it with 'git -C $PROJ_ABS fetch --all', then spawn again. Inspect the untouched worktree $WT" >&2
+    exit 1
+  fi
+  BASE_REFUSAL_CLEANUP=0
+}
+
 herdr_projection_meta_field_exact() {  # <meta> <key>
   local meta=$1 key=$2 count
   [ -f "$meta" ] && [ ! -L "$meta" ] || return 1
@@ -1126,6 +1253,7 @@ EOF
       exit 1
     fi
     validate_spawn_worktree "orca worktree create" "$W"
+    validate_spawn_base "orca worktree create"
     if [ -z "$ORCA_TERMINAL" ]; then
       ORCA_TERMINAL=$(fm_backend_orca_terminal_create "$ORCA_WORKTREE_ID" "$W") || exit 1
     fi
@@ -1273,6 +1401,7 @@ if [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
   fi
 
   validate_spawn_worktree "treehouse get" "$T"
+  validate_spawn_base "treehouse get"
 fi
 
 # Per-task temp root: /tmp/fm-<id>/ with Go's build temp nested at gotmp/. Go won't
@@ -1424,6 +1553,10 @@ META_WINDOW=$T
   echo "window=$META_WINDOW"
   echo "worktree=$WT"
   echo "project=$PROJ_ABS"
+  # base= proves what the task was built on without re-deriving it later. Written
+  # only where a project worktree was acquired and asserted; a secondmate leases a
+  # firstmate home instead, so it records none.
+  [ -z "$SPAWN_BASE_COMMIT" ] || echo "base=$SPAWN_BASE_COMMIT"
   echo "harness=$HARNESS"
   echo "kind=$KIND"
   echo "mode=$MODE"

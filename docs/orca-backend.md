@@ -30,7 +30,8 @@ Enter and Ctrl-C are supported; Escape is not.
 
 Each task has one Orca-managed git worktree and one Orca terminal.
 `fm-spawn.sh` does not call Treehouse for Orca tasks.
-The normal isolation and unlanded-work refusal rules still apply.
+The normal isolation, intended-base, and unlanded-work refusal rules still apply.
+An isolation refusal removes the worktree Orca just created, but a base refusal deliberately does not: it closes only the terminal this spawn opened and leaves the worktree in place, naming its path and its Orca worktree id so the base it carries can be inspected and the worktree removed by hand afterwards.
 
 ```text
 backend=orca
