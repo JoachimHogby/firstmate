@@ -17,7 +17,7 @@ The tracked code root contains the shared instruction, skill, documentation, wor
 `bin/fm-spawn.sh` owns the base task-metadata fields it emits, while the runtime-backend section below owns backend-specific fields and selector interpretation.
 Task meta records `base=` for the ship and scout spawns that acquire a project worktree: the commit `bin/fm-spawn.sh` resolved as that project's intended base and asserted the acquired worktree's `HEAD` against before launching, so a later reader can prove what a task was built on without re-deriving it.
 A secondmate spawn leases a firstmate home rather than a project worktree and records no `base=`.
-That commit comes from the default branch's own upstream first, then `refs/remotes/origin/HEAD`, then the local default branch, so a project that declares an upstream is checked against the remote it actually ships from while a project that declares none is still checked against the ref the worktree pool itself used.
+[`bin/fm-spawn.sh`](../bin/fm-spawn.sh) owns which ref that commit is resolved from, the order it tries, and the cases where no base resolves at all.
 The producing PR and X helpers own the fields they append, `bin/fm-classify-lib.sh` owns status-event vocabulary, and `bin/fm-crew-state.sh` owns current-state reconciliation.
 Wake, watcher, away-mode, and X-specific state mechanics remain with their named scripts and reference sections rather than being duplicated into one exhaustive state tree here.
 
