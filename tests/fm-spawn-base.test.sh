@@ -258,9 +258,11 @@ test_dirty_worktree_is_kept_rather_than_cleaned() {
   pass "a worktree holding untracked work is kept rather than cleaned and returned"
 }
 
-# A project that HAS remotes but resolves no upstream for its default branch must
-# fail closed rather than silently comparing against a local branch the pool has
-# usually moved past, and must name the command that fixes it.
+# A project that HAS remotes but resolves no upstream for its default branch has
+# no declared ship remote to check against, so the guard falls through to
+# refs/remotes/origin/HEAD - the same ref the pool bases its worktrees on - and
+# spawns instead of refusing. The guard is a deliberate no-op for this topology
+# rather than a permanent outage.
 test_remoted_project_without_upstream_falls_back_to_origin_head() {
   local rec id out status
   id=base-untracked-b6

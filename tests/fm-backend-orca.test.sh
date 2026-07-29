@@ -597,6 +597,51 @@ test_spawn_refuses_orca_nonisolated_worktree() {
   pass "fm-spawn.sh --backend orca: refuses non-isolated worktrees and closes implicit terminals"
 }
 
+# The base assertion's cleanup contract is backend-independent: unlike the
+# isolation refusal above, a base refusal closes only the terminal this spawn
+# opened and leaves the worktree in place - even the one Orca just created - so
+# the base it carries stays readable.
+test_spawn_keeps_orca_worktree_when_base_is_wrong() {
+  local proj wt data state config id out status
+  id="orcabasez3"
+  proj="$TMP_ROOT/base-refusal-project"
+  wt="$TMP_ROOT/base-refusal-wt"
+  data="$TMP_ROOT/base-refusal-data"
+  state="$TMP_ROOT/base-refusal-state"
+  config="$TMP_ROOT/base-refusal-config"
+  fm_git_init_commit "$proj"
+  git -C "$proj" branch -M main
+  git -C "$proj" -c user.name='Firstmate Tests' -c user.email='tests@example.invalid' \
+    commit --quiet --allow-empty -m 'second commit'
+  git -C "$proj" worktree add --quiet --detach "$wt" HEAD~1
+  printf 'work nobody committed\n' > "$wt/scratch.txt"
+  mkdir -p "$data/$id" "$state" "$config"
+  printf 'brief\n' > "$data/$id/brief.md"
+  touch "$state/.last-watcher-beat"
+  orca_case base-refusal
+  printf '1\n' > "$RESP/1.exit"
+  printf '{"ok":true,"result":{"repo":{"id":"repo-base"}}}\n' > "$RESP/2.out"
+  printf '{"ok":true,"result":{"worktree":{"id":"wt-base","path":"%s"},"terminal":{"handle":"term-base"}}}\n' "$wt" > "$RESP/3.out"
+  out=$( PATH="$FB:$PATH" FM_ORCA_LOG="$LOG" FM_ORCA_RESPONSES="$RESP" \
+    FM_ROOT_OVERRIDE="$ROOT" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$config" \
+    FM_PROJECTS_OVERRIDE="$TMP_ROOT/unused-projects" FM_SPAWN_NO_GUARD=1 \
+    "$ROOT/bin/fm-spawn.sh" "$id" "$proj" claude --backend orca 2>&1 )
+  status=$?
+  expect_code 1 "$status" "fm-spawn.sh --backend orca should refuse a worktree on the wrong base"
+  assert_contains "$out" "wrong base" "Orca spawn should reuse the intended-base guard"
+  assert_contains "$out" "the worktree $wt was left exactly as it was found" \
+    "Orca base refusal did not name the untouched worktree path"
+  assert_contains "$out" "orca worktree wt-base" \
+    "Orca base refusal did not name the worktree id it left registered"
+  assert_absent "$state/$id.meta" "refused Orca spawn must not record meta"
+  assert_present "$wt/scratch.txt" "the untracked work did not survive the Orca base refusal"
+  assert_contains "$(cat "$LOG")" $'orca\x1f''terminal'$'\x1f''close'$'\x1f''--terminal'$'\x1f''term-base'$'\x1f''--json' \
+    "Orca base refusal should close the terminal this spawn opened"
+  assert_not_contains "$(cat "$LOG")" $'orca\x1f''worktree'$'\x1f''rm' \
+    "Orca base refusal removed the worktree it was supposed to leave for inspection"
+  pass "fm-spawn.sh --backend orca: a base refusal closes the terminal and keeps the worktree"
+}
+
 test_spawn_removes_orca_worktree_when_terminal_create_fails() {
   local proj wt data state config id out status
   id="orcatermfailz8"
@@ -1307,6 +1352,7 @@ test_spawn_writes_orca_metadata_and_launches_harness
 test_spawn_refuses_orca_secondmate_before_home_mutation
 test_spawn_refuses_orca_when_runtime_not_ready
 test_spawn_refuses_orca_nonisolated_worktree
+test_spawn_keeps_orca_worktree_when_base_is_wrong
 test_spawn_removes_orca_worktree_when_terminal_create_fails
 test_spawn_preserves_orca_metadata_when_abort_cleanup_fails
 test_spawn_releases_orca_resources_when_metadata_write_fails
